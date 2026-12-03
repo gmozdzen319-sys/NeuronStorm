@@ -13,7 +13,12 @@ export function transferReviewText(review){
   const units=value=>{if(typeof value!=='string'||!/^(0|[1-9]\d*)(\.\d{1,18})?$/.test(value))throw Error('Unable to verify the fee quote.');const [a,b='']=value.split('.');return BigInt(a)*10n**18n+BigInt(b.padEnd(18,'0'));};
   const fee=units(review.networkFee),service=units(review.serviceFee),total=units(review.totalFee);
   if(fee<=0n||service!==(fee+19n)/20n||total!==fee+service||review.feeCurrency!=='QUAI'||review.feePaidBy!=='Your wallet')throw Error('Unable to verify the fee quote.');
-  return `${base}\nToken contract: ${review.token}\nQuoted network fee: ${review.networkFee} QUAI\nService fee (5%): ${review.serviceFee} QUAI\nTotal fee from your wallet: ${review.totalFee} QUAI\nThe recipient receives the full amount. The network fee is a fixed quote; actual network usage may differ.`;
+  const native=/^0x0{40}$/i.test(review.token);
+  const amount=native?units(review.amount):0n;
+  const scale=10n**18n, format=value=>`${value/scale}.${String(value%scale).padStart(18,'0')}`.replace(/\.?0+$/u,'');
+  const debit=native?`${format(amount+total)} QUAI`:`${review.amount} ${review.symbol||'token'} + ${review.totalFee} QUAI`;
+  const warning=native&&total>amount?'Warning: The fee is higher than the amount you are sending.\n':'';
+  return `${warning}Recipient receives: ${review.amount} ${review.symbol||'QUAI'}\nTotal from your wallet: ${debit}\n${base}\nToken contract: ${review.token}\nQuoted network fee: ${review.networkFee} QUAI\nService fee (5%): ${review.serviceFee} QUAI\nTotal fee from your wallet: ${review.totalFee} QUAI\nThe network fee is a fixed quote; actual network usage may differ.`;
 }
 export async function deviceResponse(kind,options){
   if(!globalThis.isSecureContext||!navigator.credentials||!globalThis.PublicKeyCredential)throw Error('This browser cannot use passkeys. Choose Pelagus or BillPay.');
@@ -227,17 +232,19 @@ export function createPasskeyUI({api,onExternal,onAccount,onSetupReady=()=>{}}){
     $('#pk-send-form').hidden=false;$('#pk-recipient').focus();
   });
   for(const id of ['#pk-recipient','#pk-amount','#pk-send-token'])$(id).addEventListener('input',()=>{transfer=null;$('#pk-send-review').hidden=true;});
-  $('#pk-send-form').addEventListener('submit',async event=>{event.preventDefault();if(sending)return;const revision=epoch;transfer=null;$('#pk-send-review').hidden=true;sending=true;$('#pk-review-button').disabled=true;$('#pk-send-status').textContent='Preparing…';
+  async function prepareTransfer(requoteFrom){if(sending)return;const revision=epoch;transfer=null;$('#pk-send-review').hidden=true;sending=true;$('#pk-review-button').disabled=true;$('#pk-send-status').textContent='Preparing…';
     $('#pk-progress-send').hidden=true;const progress=trackProgress('prepare',revision);
-    try{const r=await api('/api/passkey/wallet/send/prepare',{progressId:progress.id,...(paymentIntent?{paymentIntent:paymentIntent.id}:{}),recipient:$('#pk-recipient').value.trim(),amount:$('#pk-amount').value.trim(),...(feeMode?{token:$('#pk-send-token').value}:{})});if(revision!==epoch)return;const reviewText=transferReviewText(r.review);transfer=r;
+    try{const r=await api('/api/passkey/wallet/send/prepare',{progressId:progress.id,...(requoteFrom?{requoteFrom}:{}),...(paymentIntent?{paymentIntent:paymentIntent.id}:{}),recipient:$('#pk-recipient').value.trim(),amount:$('#pk-amount').value.trim(),...(feeMode?{token:$('#pk-send-token').value}:{})});if(revision!==epoch)return;const reviewText=transferReviewText(r.review);transfer=r;
       progress.stop();paintProgress('prepare',100,'Ready · Confirm with your Passkey');
       $('#pk-review-text').textContent=reviewText;
       $('#pk-send-review').hidden=false;$('#pk-confirm').disabled=false;$('#pk-send-status').textContent='Awaiting confirmation. Review the recipient and amount carefully.';
+      if(requoteFrom)$('#pk-send-status').textContent='The previous quote was too low. Nothing was sent. Review the updated fee and confirm again with your passkey.';
       watchTransfers([{id:r.id,phase:'awaiting_confirmation',created_at:Date.now()}],revision,r.id);
     }catch(error){if(revision===epoch){$('#pk-send-status').textContent=error.message;$('#pk-progress-prepare-message').textContent='Preparation could not complete. See the message below.';}}finally{progress.stop();sending=false;if(revision===epoch)$('#pk-review-button').disabled=false;}
-  });
+  }
+  $('#pk-send-form').addEventListener('submit',event=>{event.preventDefault();void prepareTransfer();});
   $('#pk-confirm').addEventListener('click',async()=>{if(!transfer||sending)return;const request=transfer,revision=epoch;transfer=null;sending=true;$('#pk-confirm').disabled=true;$('#pk-review-button').disabled=true;
-    let confirmationSubmitted=false,progress;
+    let confirmationSubmitted=false,progress,requote=false;
     try{$('#pk-send-status').textContent='Awaiting confirmation on your device…';const response=await deviceResponse('login',request.options);if(revision!==epoch)return;
       confirmationSubmitted=true;
       progress=trackProgress('send',revision);
@@ -246,8 +253,8 @@ export function createPasskeyUI({api,onExternal,onAccount,onSetupReady=()=>{}}){
       $('#pk-send-status').textContent=result.status==='confirmed'?'Confirmed. Transaction: '+result.transactionHash:result.status==='failed'?'Failed. No automatic retry will be sent.':result.status==='submitting'?'Checking transaction status… Do not send again.':'Stopped. No automatic retry will be sent.';
     }catch(error){if(revision===epoch){$('#pk-send-status').textContent=confirmationErrorText(confirmationSubmitted,error);
       // Read-only status lookup after an uncertain HTTP response; never repeat POST.
-      try{const s=await api('/api/passkey/wallet/send/'+request.id);if(revision===epoch&&s.transactionHash)$('#pk-send-status').textContent=(s.status==='confirmed'?'Confirmed. ':'Check this transaction before sending again. ')+s.transactionHash;}catch{}
-    }}finally{progress?.stop();sending=false;if(revision===epoch)$('#pk-review-button').disabled=false;}
+      try{const s=await api('/api/passkey/wallet/send/'+request.id);if(revision===epoch&&confirmationSubmitted&&!paymentIntent&&s.status==='stopped'&&s.receipt?.broadcast===false&&s.receipt.code==='FEE_REQUOTE_REQUIRED'&&!s.transactionHash)requote=true;else if(revision===epoch&&s.transactionHash)$('#pk-send-status').textContent=(s.status==='confirmed'?'Confirmed. ':'Check this transaction before sending again. ')+s.transactionHash;}catch{}
+    }}finally{progress?.stop();sending=false;if(revision===epoch){$('#pk-review-button').disabled=false;if(requote)await prepareTransfer(request.id);}}
   });
 
   $('#pk-manage').addEventListener('click',async()=>{

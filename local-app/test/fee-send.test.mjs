@@ -64,15 +64,27 @@ test('Quoted Send: genuine WebAuthn, PostgreSQL consumption, token amounts and a
  await t.test('same operation never reuses challenge, even at same timestamp',async()=>{const p=await prepare(),response=d.assertion(p.options.challenge);await stop(p.id);const q=await prepare();assert.notEqual(q.options.challenge,p.options.challenge);await assert.rejects(service.confirm(account,{id:q.id,response}));});
  await t.test('invalid origin, RP and user presence stop without execution',async()=>{for(const opts of [{extra:{origin:'https://evil.example'}},{extra:{crossOrigin:true}},{flags:1}]){const before=executions,p=await prepare();await assert.rejects(service.confirm(account,{id:p.id,response:d.assertion(p.options.challenge,opts)}));assert.equal(executions,before);assert.equal((await service.status(account,p.id)).status,'stopped');}});
  await t.test('over-fee preflight stops and requires a new quote and fresh passkey',async()=>{
-  const normalExecute=executor.execute,before=executions,p=await prepare(),oldResponse=d.assertion(p.options.challenge);
-  executor.execute=async()=>{throw Object.assign(Error('above accepted fee'),{code:'FEE_REQUOTE_REQUIRED'});};
-  await assert.rejects(service.confirm(account,{id:p.id,response:oldResponse}),/Review a new quote and approve it again with your passkey/);
-  assert.equal(executions,before);assert.equal((await service.status(account,p.id)).status,'stopped');
-  await assert.rejects(service.confirm(account,{id:p.id,response:oldResponse}));executor.execute=normalExecute;
-  const next=await prepare();assert.notEqual(next.options.challenge,p.options.challenge);
-  const saved=await app.db.prepare('SELECT plan FROM passkey_native_operations WHERE id=$1').get(next.id);
-  await assert.rejects(verifyQuotedAssertion(JSON.parse(saved.plan).operation,oldResponse,row));
-  assert.equal((await service.confirm(account,{id:next.id,response:d.assertion(next.options.challenge)})).status,'confirmed');assert.equal(executions,before+1);
+  const normalExecute=executor.execute,normalQuote=executor.quote;
+  t.after(()=>{executor.execute=normalExecute;executor.quote=normalQuote;});
+  for(const token of [ZERO_TOKEN,'0x0000000000000000000000000000000000000004']){
+   const before=executions,p=await prepare({token}),oldResponse=d.assertion(p.options.challenge);
+   executor.execute=async()=>{throw Object.assign(Error('above accepted fee'),{code:'FEE_REQUOTE_REQUIRED',observedGas:'11000000000000000'});};
+   await assert.rejects(service.confirm(account,{id:p.id,response:oldResponse}),/Review a new quote and approve it again with your passkey/);
+   assert.equal(executions,before);
+   const stopped=await service.status(account,p.id);assert.equal(stopped.status,'stopped');assert.equal(stopped.transactionHash,null);
+   assert.deepEqual(stopped.receipt,{broadcast:false,code:'FEE_REQUOTE_REQUIRED',observedGas:'11000000000000000'});
+   await assert.rejects(service.confirm(account,{id:p.id,response:oldResponse}));
+   await assert.rejects(prepare({token,amount:'1',requoteFrom:p.id}),/previous quote is unavailable/);
+   await assert.rejects(prepare({token,requoteFrom:crypto.randomUUID()}),/previous quote is unavailable/);
+   executor.execute=normalExecute;
+   executor.quote=async(row,op,view,{observedGasFloor})=>({...await normalQuote(),networkFee:String(observedGasFloor*100n)});
+   const next=await prepare({token,requoteFrom:p.id});assert.notEqual(next.options.challenge,p.options.challenge);assert.equal(next.review.networkFee,'1.1');
+   assert.equal(executions,before);
+   const saved=await app.db.prepare('SELECT plan FROM passkey_native_operations WHERE id=$1').get(next.id);
+   await assert.rejects(verifyQuotedAssertion(JSON.parse(saved.plan).operation,oldResponse,row));
+   assert.equal((await service.confirm(account,{id:next.id,response:d.assertion(next.options.challenge)})).status,'confirmed');assert.equal(executions,before+1);
+   executor.quote=normalQuote;
+  }
  });
  await t.test('insufficient QUAI for fee, cross-account access, expiry and parallel prepare',async()=>{view.balanceWei='1';await assert.rejects(prepare());view.balanceWei='100000000000000000000';const p=await prepare();await assert.rejects(prepare());await assert.rejects(service.status({...account,id:'other'},p.id));time+=120001;await assert.rejects(service.confirm(account,{id:p.id,response:d.assertion(p.options.challenge)}));});
  await t.test('expired confirmation closes on status read after restart without signing or another prepare',async()=>{

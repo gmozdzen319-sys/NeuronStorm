@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {QuaiTransaction} from 'quais';
 import {walletABI} from './chain.mjs';
 import {feeDigest,ZERO_TOKEN,validateFeeExecution} from './fee-operation.mjs';
+import {feeQuoteSample} from './fee-estimate-policy.mjs';
 import {feeWalletABI,feeAccessList as canonicalACL,boundFeeTransaction as bound,reserveFee} from './fee-plan.mjs';
 import {Interface} from 'quais';
 import {SAFETY_MARGIN,fingerprint} from './transaction-policy.mjs';
@@ -52,7 +53,7 @@ export function createFeeExecutor(db,{chain,relayer,grantId,signer,sendRaw,prefl
    assert(deadline>BigInt(s.block.woHeader.timestamp)+90n,'Token approval too close to block time; prepare a new quote');
   }
  };
- async function quote(row,operation){
+ async function quote(row,operation,{observedGasFloor=0n}={}){
   assert(await available());assert.equal(row.generation,3);
   sendStage('quote.stabilization');
   const stable=await stabilize({sources:[{name:'official Cyprus-1',rpc}],entries:[{address:relayer,storageKeys:[]},{address:row.plan.address,storageKeys:[]}]});assert(stable.stable);
@@ -62,11 +63,13 @@ export function createFeeExecutor(db,{chain,relayer,grantId,signer,sendRaw,prefl
   // signature execution: exact native execution on pinned RPC state is mandatory.
   sendStage('quote.estimation');
   const estimate=await estimateQuote({rpc,row,operation:structuredClone(operation),state:structuredClone(s),gasPrice:String(gasPrice),relayer});
-  const gasLimit=BigInt(estimate.gasLimit),estimatedGas=BigInt(estimate.estimatedGas);
+  const gasLimit=BigInt(estimate.gasLimit),baselineGas=BigInt(estimate.estimatedGas);
+  const observedGas=BigInt(observedGasFloor),estimatedGas=observedGas>baselineGas?observedGas:baselineGas;
+  if(observedGas>gasLimit)throw Object.assign(new Error('The previous transfer needs more gas than the current safe limit. No transaction was sent.'),{status:409});
   assert(estimatedGas>0n&&gasLimit>=estimatedGas);assert(gasLimit<=BigInt(s.block.header.gasLimit));
   sendStage('quote.reserve');
   const maximumFeeWei=String(await budget(gasPrice,s,gasLimit));
-  return {relayer,gasPrice:String(gasPrice),gasLimit:String(gasLimit),networkFee:String(estimatedGas*gasPrice),estimatedGas:String(estimatedGas),maximumFeeWei,state:s};
+  return {relayer,gasPrice:String(gasPrice),gasLimit:String(gasLimit),networkFee:String(estimatedGas*gasPrice),estimatedGas:String(estimatedGas),syntheticGas:String(estimate.measuredGas??baselineGas),isRequote:observedGas>0n,maximumFeeWei,state:s};
  }
  async function prepare(row,operation,view,pricing){
   assert(await available());assert.equal(row.generation,3);assert.equal(operation.quote.networkFee,pricing.networkFee);assert.equal(operation.quote.gasPrice,pricing.gasPrice);
@@ -75,7 +78,7 @@ export function createFeeExecutor(db,{chain,relayer,grantId,signer,sendRaw,prefl
   const token=operation.quote.token,tokenFunds=token===ZERO_TOKEN?null:await tokenBalance(token,row.plan.address,s.block.woHeader.number);
   validateFeeExecution(operation,{estimatedGas:pricing.estimatedGas,gasLimit:pricing.gasLimit,gasPrice:pricing.gasPrice,walletQuai:s.walletBalance,tokenBalance:tokenFunds});
   assert.equal(String(await budget(BigInt(pricing.gasPrice),s,pricing.gasLimit)),pricing.maximumFeeWei);
-  return {operation:structuredClone(operation),gasPrice:pricing.gasPrice,gasLimit:pricing.gasLimit,relayer,relayerNonce:s.nonce,relayerBalance:s.balance,walletBalance:s.walletBalance,tokenBalance:tokenFunds,maximumFeeWei:pricing.maximumFeeWei};
+  return {operation:structuredClone(operation),gasPrice:pricing.gasPrice,gasLimit:pricing.gasLimit,relayer,relayerNonce:s.nonce,relayerBalance:s.balance,walletBalance:s.walletBalance,tokenBalance:tokenFunds,maximumFeeWei:pricing.maximumFeeWei,quoteSample:{block:pricing.state.block.hash,syntheticGas:pricing.syntheticGas,isRequote:pricing.isRequote}};
  }
  async function execute({id,accountId,row,prepared,auth}){
   assert(settle,'Verified settlement required before execution');
@@ -99,6 +102,10 @@ export function createFeeExecutor(db,{chain,relayer,grantId,signer,sendRaw,prefl
   assert.equal(JSON.stringify(tx),unlisted,'Preflight mutated transaction');
   tx.accessList=canonicalACL(simulation.accessList);const commitment=fingerprint(bound(tx));
   const validateSimulation=sim=>validateFeeExecution(op,{estimatedGas:sim.gasUsed,gasLimit,gasPrice:price,walletQuai:s.walletBalance,tokenBalance:tokenBefore?.wallet});
+  try{
+   const sample=feeQuoteSample({quoteSample:prepared.quoteSample,token,networkFee:op.quote.networkFee,gasPrice:price,exactGas:simulation.gasUsed,block:s.block.hash});
+   if(sample)console.info('[wallet-fee-sample]',JSON.stringify(sample));
+  }catch{/* Measurement must not affect transaction approval or execution. */}
   sendStage('execute.quote_validation');
   validateSimulation(simulation);assert.equal(fingerprint(bound(tx)),commitment);
   async function gate(){

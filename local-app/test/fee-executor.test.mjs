@@ -58,7 +58,7 @@ async function fixture(t,{token=false}={}){
  const executor=createFeeExecutor(db,{chain,relayer,grantId,settle:async id=>{if(settlementUnavailable)throw Error('temporary post-receipt failure');return reconciler.reconcile(id);},estimateQuote:async()=>({gasLimit:'600000',estimatedGas:'450000'}),stabilize:async()=>({stable:true}),signer:{getAddress:()=>signer.getAddress(),signTransaction:async tx=>{signCalls++;if(changedData)tx.data+='00';return signer.signTransaction(tx);}},sendRaw:async raw=>{sent++;signed=QuaiTransaction.from(raw);if(ambiguous)throw Error('uncertain network');return signed.hash;},verifyNetwork:async()=>true,preflight:async(rpc,tx,row,block)=>{if(preflightFail)throw Error('native mismatch');const accessList=[{address:row.address,storageKeys:alterACL?[hash(9)]:[]}];if(aclDrift)alterACL=true;return {accessList,gasUsed:String(gas),accounts:await captureAccounts(rpc,[{address:row.address,storageKeys:[]}],block),block};}});
  const prepare=async()=>{const pricing=await executor.quote(row,operation);operation.quote={...operation.quote,relayer,networkFee:pricing.networkFee,gasPrice:pricing.gasPrice};operation.digest=feeDigest(operation);return executor.prepare(row,operation,null,pricing);};
  async function execute(prepared){await db.prepare("INSERT INTO passkey_native_operations(id,account_id,credential_id,phase,plan,assertion,created_at,expires_at) VALUES($1,$2,$3,'authorized',$4,$5,$6,$7)").run(id,accountId,credentialId,JSON.stringify(prepared),JSON.stringify(auth),now,now+120000);return executor.execute({id,accountId,row,prepared,auth});}
- return {db,executor,reconciler,prepare,execute,id,grantId,get sent(){return sent;},get signCalls(){return signCalls;},set:(key,value)=>{if(key==='fault')proofFault=value;if(key==='concurrent')recipientConcurrent=value;if(key==='missing')missingReceipt=value;if(key==='settlement')settlementUnavailable=value;if(key==='gas')gas=value;if(key==='price')gasPrice=value;if(key==='nonce')nonce=value;if(key==='acl')aclDrift=value;if(key==='preflight')preflightFail=value;if(key==='ambiguous')ambiguous=value;if(key==='failed')failedReceipt=value;if(key==='data')changedData=value;if(key==='reorg')reorg=value;},get signed(){return signed;}};
+ return {db,row,executor,reconciler,prepare,execute,id,grantId,get sent(){return sent;},get signCalls(){return signCalls;},set:(key,value)=>{if(key==='fault')proofFault=value;if(key==='concurrent')recipientConcurrent=value;if(key==='missing')missingReceipt=value;if(key==='settlement')settlementUnavailable=value;if(key==='gas')gas=value;if(key==='price')gasPrice=value;if(key==='nonce')nonce=value;if(key==='acl')aclDrift=value;if(key==='preflight')preflightFail=value;if(key==='ambiguous')ambiguous=value;if(key==='failed')failedReceipt=value;if(key==='data')changedData=value;if(key==='reorg')reorg=value;},get signed(){return signed;}};
 }
 test('Executor freezes fee, checks signed bytes and commits one confirmed transfer',async t=>{const f=await fixture(t),p=await f.prepare();f.set('price',999999999999999n);await f.execute(p);assert.equal(f.sent,1);assert.equal(String(f.signed.gasPrice),p.gasPrice);assert.equal((await f.db.prepare('SELECT phase FROM passkey_native_operations WHERE id=$1').get(f.id)).phase,'confirmed');await assert.rejects(f.executor.execute({}));assert.equal(f.sent,1);});
 test('Fee executor rejects insufficient approved budget before signing',async t=>{const f=await fixture(t);await f.db.prepare('UPDATE passkey_relayer_grants SET budget_wei=1 WHERE id=$1').run(f.grantId);await assert.rejects(f.prepare());assert.equal(f.sent,0);});
@@ -203,4 +203,22 @@ test('Receipt reorg at final atomic gate cannot commit a settlement',async t=>{
  assert.equal((await f.db.prepare('SELECT phase FROM passkey_native_operations WHERE id=$1').get(f.id)).phase,'submitting');
  assert.equal((await f.db.prepare('SELECT reserved_wei FROM passkey_relayer_grants WHERE id=$1').get(f.grantId)).reserved_wei,p.maximumFeeWei);
  assert.equal((await f.db.prepare('SELECT * FROM passkey_relayer_lanes').all()).length,1);
+});
+
+// All quote/exact measurements in this fixture are pinned to the same block.
+// Run both asset paths, and keep the previously reserved execution cap strict.
+for(const token of [false,true])test('A fresh '+(token?'token':'QUAI')+' quote is calibrated by the exact gas observed at the same block',async t=>{
+ const f=await fixture(t,{token}),first=await f.prepare();f.set('gas',475000n);
+ let observed;
+ await assert.rejects(f.execute(first),error=>{
+  assert.equal(error.code,'FEE_REQUOTE_REQUIRED');observed=BigInt(error.observedGas);return true;
+ });
+ assert.equal(observed,475000n);assert.equal(f.sent,0);assert.equal(f.signCalls,0);
+ const revised=await f.executor.quote(f.row,first.operation,{observedGasFloor:observed});
+ await assert.rejects(f.executor.quote(f.row,first.operation,{observedGasFloor:600001n}),/current safe limit/);
+ assert.equal(revised.state.block.hash,hash(16));
+ assert.equal(revised.estimatedGas,'475000');
+ assert.equal(revised.gasLimit,first.gasLimit);
+ assert.equal(revised.maximumFeeWei,first.maximumFeeWei);
+ assert.equal(f.sent,0);assert.equal(f.signCalls,0);
 });

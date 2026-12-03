@@ -43,7 +43,15 @@ export function createFeeSend(db,{loadWallet,chain,executor=null,now=Date.now}){
   // Executor quotes without a signature. Final exact-assertion preflight is
   // mandatory after user presence; it must stop if this quote is insufficient.
   sendStage('prepare.quote');
-  const pricing=await executor.quote(row,structuredClone(op),view);
+  let observedGasFloor=0n;
+  if(input.requoteFrom!==undefined){
+   if(typeof input.requoteFrom!=='string'||!/^[-a-f0-9]{36}$/i.test(input.requoteFrom))throw fail(409,'The previous quote is unavailable.');
+   const prior=await db.prepare("SELECT plan,receipt FROM passkey_native_operations WHERE id=$1 AND account_id=$2 AND credential_id=$3 AND phase='stopped' AND expires_at>$4").get(input.requoteFrom,account.id,row.credential_id,now()-300000);
+   const receipt=prior?.receipt?JSON.parse(prior.receipt):null,old=prior?JSON.parse(prior.plan).operation:null;
+   if(receipt?.broadcast!==false||receipt.code!=='FEE_REQUOTE_REQUIRED'||!/^\d{1,20}$/.test(receipt.observedGas)||old?.wallet!==op.wallet||old.epoch!==op.epoch||old.walletNonce!==op.walletNonce||old.quote.token!==token||old.quote.recipient!==recipient||old.quote.amount!==amount)throw fail(409,'The previous quote is unavailable for this transfer. Review a new quote.');
+   observedGasFloor=BigInt(receipt.observedGas);
+  }
+  const pricing=await executor.quote(row,structuredClone(op),view,{observedGasFloor});
   // User-presence time starts after the read-only estimate, not while RPC and
   // native simulation are running. Nothing has been signed at this point.
   expires=now()+validityMs;op.deadline=String(Math.floor(expires/1000));
@@ -91,6 +99,10 @@ export function createFeeSend(db,{loadWallet,chain,executor=null,now=Date.now}){
    return status(account,job.id);
   }catch(error){
    sendStopped(error);
+   if(error.code==='FEE_REQUOTE_REQUIRED'&&typeof error.observedGas==='string'&&/^\d{1,20}$/.test(error.observedGas)){
+    const result=await db.prepare("UPDATE passkey_native_operations SET phase='stopped',receipt=$2 WHERE id=$1 AND phase='authorized' AND tx_hash IS NULL AND receipt IS NULL AND NOT EXISTS (SELECT 1 FROM passkey_relayer_intents WHERE operation_id=$1)").run(job.id,JSON.stringify({broadcast:false,code:'FEE_REQUOTE_REQUIRED',observedGas:error.observedGas}));
+    if(result.changes)throw fail(409,'The required network fee exceeds your approved quote. No transaction was sent. Review a new quote and approve it again with your passkey.');
+   }
    await db.prepare("UPDATE passkey_native_operations SET phase='stopped' WHERE id=$1 AND phase IN ('verifying','authorized')").run(job.id);
    const current=await status(account,job.id);
    if(current.status==='submitting')return current;
