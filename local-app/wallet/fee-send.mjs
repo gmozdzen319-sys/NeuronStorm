@@ -6,6 +6,7 @@ import {randomBytes,randomUUID} from 'node:crypto';
 import {formatUnits} from 'quais';
 import {feeAddress,feeDigest,quotedFee,tokenAmount,ZERO_TOKEN} from './fee-operation.mjs';
 import {verifyQuotedAssertion} from './operation.mjs';
+import {FEE_SEND_INCLUSION_BUFFER_MS,assertFeeSendInclusionTime} from './fee-send-timing.mjs';
 
 const fail=(status,message)=>Object.assign(new Error(message),{status});
 const unavailable=()=>fail(423,'Sending is temporarily unavailable. Your funds remain in your wallet.');
@@ -35,11 +36,11 @@ export function createFeeSend(db,{loadWallet,chain,executor=null,now=Date.now}){
   const asset=token===ZERO_TOKEN?{decimals:18,symbol:'QUAI',balanceWei:view.balanceWei}:await chain.token(row.plan,token,view.block);
   let amount;try{amount=tokenAmount(input.amount,asset.decimals);}catch{throw fail(400,'Enter a positive amount within the token’s decimal precision.');}
   if(BigInt(asset.balanceWei)<BigInt(amount))throw fail(409,'Insufficient token balance.');
-  // Token calls need additional state capture/preflight and inclusion time.
-  // Keep native QUAI's existing window unchanged. Never extend a signed plan.
+  // Preserve the existing UI confirmation windows. Give the independently
+  // signed on-chain deadline additional time for simulation and block inclusion.
   const validityMs=token===ZERO_TOKEN?120000:300000;
   const id=randomUUID();let expires=now()+validityMs;
-  const op={chainId:9,action:6,wallet:row.plan.address,epoch:view.epoch,walletNonce:view.nonce,deadline:String(Math.floor(expires/1000)),quote:{token,recipient,amount,requestId:'0x'+randomBytes(32).toString('hex')}};
+  const op={chainId:9,action:6,wallet:row.plan.address,epoch:view.epoch,walletNonce:view.nonce,deadline:String(Math.floor((expires+FEE_SEND_INCLUSION_BUFFER_MS)/1000)),quote:{token,recipient,amount,requestId:'0x'+randomBytes(32).toString('hex')}};
   // Executor quotes without a signature. Final exact-assertion preflight is
   // mandatory after user presence; it must stop if this quote is insufficient.
   sendStage('prepare.quote');
@@ -54,7 +55,7 @@ export function createFeeSend(db,{loadWallet,chain,executor=null,now=Date.now}){
   const pricing=await executor.quote(row,structuredClone(op),view,{observedGasFloor});
   // User-presence time starts after the read-only estimate, not while RPC and
   // native simulation are running. Nothing has been signed at this point.
-  expires=now()+validityMs;op.deadline=String(Math.floor(expires/1000));
+  expires=now()+validityMs;op.deadline=String(Math.floor((expires+FEE_SEND_INCLUSION_BUFFER_MS)/1000));
   op.quote={...op.quote,relayer:feeAddress(pricing.relayer),networkFee:String(pricing.networkFee),gasPrice:String(pricing.gasPrice)};
   op.digest=feeDigest(op);
   const fee=quotedFee(1,op.quote.networkFee);
@@ -82,7 +83,7 @@ export function createFeeSend(db,{loadWallet,chain,executor=null,now=Date.now}){
   try{
    sendStage('confirm.wallet_and_deadline');
    const row=await wallet(account),prepared=JSON.parse(job.plan),op=prepared.operation;
-   assert.equal(row.credential_id,job.credential_id);assert.equal(op.wallet,row.plan.address);assert(BigInt(op.deadline)>BigInt(Math.floor(now()/1000))+30n);
+   assert.equal(row.credential_id,job.credential_id);assert.equal(op.wallet,row.plan.address);assertFeeSendInclusionTime(op.deadline,now());
    sendStage('confirm.passkey');
    const verified=await verifyQuotedAssertion(op,input.response,row);
    sendStage('confirm.credential_and_authorization');
@@ -90,7 +91,9 @@ export function createFeeSend(db,{loadWallet,chain,executor=null,now=Date.now}){
     const c=await db.prepare('SELECT counter,revoked_at FROM passkey_credentials WHERE id=$1 AND account_id=$2 FOR UPDATE').get(row.credential_id,account.id);
     assert(c&&c.revoked_at===null);assert.equal(c.counter,row.counter);
     await db.prepare('UPDATE passkey_credentials SET counter=$1,last_used=$2 WHERE id=$3').run(verified.counter,now(),row.credential_id);
-    await db.prepare("UPDATE passkey_native_operations SET phase='authorized',assertion=$1 WHERE id=$2 AND phase='verifying'").run(JSON.stringify(verified.auth),job.id);
+    const at=now();assertFeeSendInclusionTime(op.deadline,at);
+    const authorized=await db.prepare("UPDATE passkey_native_operations SET phase='authorized',assertion=$1,expires_at=$3 WHERE id=$2 AND phase='verifying' AND expires_at>$4").run(JSON.stringify(verified.auth),job.id,Number(op.deadline)*1000,at);
+    if(authorized.changes!==1)throw fail(409,'This confirmation expired or was already used. No retry was sent.');
    });
    // Executor retains submitting on an ambiguous result. Neither status reads,
    // login nor a second confirmation can send the same operation again.

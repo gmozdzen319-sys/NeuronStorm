@@ -28,7 +28,7 @@ async function fixture(t,{token=false}={}){
  await db.prepare('INSERT INTO passkey_relayer_grants(id,relayer,budget_wei,expires_at,enabled) VALUES($1,$2,$3,$4,TRUE)').run(grantId,relayer,'300000000000000000000',now+600000);
  row.plan.runtimeHash=keccak256('0x6000');
  const infrastructure={factory:infra.factory,implementation:infra.implementation,factoryHash:keccak256('0x6000'),implementationHash:keccak256('0x6000')};
- const operation={chainId:9,wallet:row.plan.address,action:6,epoch:'0',walletNonce:'0',deadline:String(Math.floor(now/1000)+120),quote:{token:token?tokenAddress:ZERO_TOKEN,recipient,amount:token?'7000000':'7000000000000000',requestId:hash(123)}};
+ const operation={chainId:9,wallet:row.plan.address,action:6,epoch:'0',walletNonce:'0',deadline:String(Math.floor(now/1000)+360),quote:{token:token?tokenAddress:ZERO_TOKEN,recipient,amount:token?'7000000':'7000000000000000',requestId:hash(123)}};
  let proofFault=null,recipientConcurrent=false,missingReceipt=false,settlementUnavailable=false;
  const auth=[hash(1),hash(1),0,0,'0x'+'00'.repeat(37),'{}'];let signCalls=0,gas=400000n,sent=0,signed,gasPrice=30000000000000n,nonce=0n,alterACL=false,aclDrift=false,preflightFail=false,ambiguous=false,failedReceipt=false,changedData=false,reorg=false;
  const block=n=>({hash:hash(n),woHeader:{hash:hash(n),parentHash:hash(n-1),location:'0x0000',number:q(n),timestamp:q(Math.floor(now/1000))},header:{quaiStateSize:'0x1',gasLimit:'0x989680'}});
@@ -126,10 +126,9 @@ test('Reviewed historical pre-broadcast incident releases once; unknown broadcas
  assert.equal((await f.db.prepare('SELECT reserved_wei FROM passkey_relayer_grants WHERE id=$1').get(f.grantId)).reserved_wei,'0');
 });
 
-for(const token of [false,true])test('Inclusion headroom policy preserves native QUAI and stops short-lived token approvals: '+token,async t=>{
+for(const token of [false,true])test('Inclusion headroom stops a short-lived QUAI or token approval: '+token,async t=>{
  const f=await fixture(t,{token}),p=await f.prepare();p.operation.deadline=String(Math.floor(Date.now()/1000)+70);p.operation.digest=feeDigest(p.operation);
- if(token){await assert.rejects(f.execute(p),/Token approval too close/);assert.equal(f.sent,0);assert.equal(f.signCalls,0);}
- else{await f.execute(p);assert.equal(f.sent,1);}
+ await assert.rejects(f.execute(p),/Not enough time for network inclusion/);assert.equal(f.sent,0);assert.equal(f.signCalls,0);
 });
 
 for(const token of [false,true])test('Transaction-scoped settlement tolerates unrelated recipient activity: '+token,async t=>{

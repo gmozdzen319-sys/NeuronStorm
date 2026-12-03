@@ -10,6 +10,7 @@ const reasons=new Map([
  ['Native access-list discovery did not stabilize','ACCESS_LIST_UNSTABLE'],
  ['No approved relayer budget','RELAYER_BUDGET_UNAVAILABLE'],
  ['Expired operation','OPERATION_EXPIRED'],
+ ['Not enough time for network inclusion; prepare a new quote','INCLUSION_WINDOW_TOO_SHORT'],
  ['Token approval too close to expiry; prepare a new quote','TOKEN_APPROVAL_WINDOW_TOO_SHORT'],
  ['Token approval too close to block time; prepare a new quote','TOKEN_BLOCK_WINDOW_TOO_SHORT'],
  ['This confirmation expired or was already used. No retry was sent.','CONFIRMATION_EXPIRED_OR_USED'],

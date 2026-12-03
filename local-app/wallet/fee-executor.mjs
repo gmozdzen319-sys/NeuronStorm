@@ -5,6 +5,7 @@ import {QuaiTransaction} from 'quais';
 import {walletABI} from './chain.mjs';
 import {feeDigest,ZERO_TOKEN,validateFeeExecution} from './fee-operation.mjs';
 import {feeQuoteSample} from './fee-estimate-policy.mjs';
+import {assertFeeSendInclusionTime} from './fee-send-timing.mjs';
 import {feeWalletABI,feeAccessList as canonicalACL,boundFeeTransaction as bound,reserveFee} from './fee-plan.mjs';
 import {Interface} from 'quais';
 import {SAFETY_MARGIN,fingerprint} from './transaction-policy.mjs';
@@ -44,14 +45,7 @@ export function createFeeExecutor(db,{chain,relayer,grantId,signer,sendRaw,prefl
  const tokenABI=new Interface(['function balanceOf(address) view returns(uint256)']);
  const tokenBalance=async(token,owner,tag)=>String(tokenABI.decodeFunctionResult('balanceOf',await rpc('quai_call',[{to:token,data:tokenABI.encodeFunctionData('balanceOf',[owner])},tag]))[0]);
  async function budget(price,s,gasLimit){const g=await grant();return BigInt(reserveFee({gasPrice:price,gasLimit,relayerBalance:s.balance,remainingBudget:BigInt(g.budget_wei)-BigInt(g.reserved_wei),safetyMargin:SAFETY_MARGIN}));}
- const checkOperation=(op,s)=>{assert.equal(op.digest,feeDigest(op));assert.equal(op.walletNonce,s.walletNonce);assert.equal(op.epoch,s.epoch);assert.equal(lower(op.quote.relayer),lower(relayer));assert(BigInt(op.deadline)>BigInt(Math.floor(now()/1000))+30n);
-  // All compatible tokens use one bounded policy, with no token whitelist.
-  // Leave native QUAI unchanged; a short token window requires a fresh approval.
-  if(op.quote.token!==ZERO_TOKEN){
-   const deadline=BigInt(op.deadline);
-   assert(deadline>BigInt(Math.floor(now()/1000))+90n,'Token approval too close to expiry; prepare a new quote');
-   assert(deadline>BigInt(s.block.woHeader.timestamp)+90n,'Token approval too close to block time; prepare a new quote');
-  }
+ const checkOperation=(op,s)=>{assert.equal(op.digest,feeDigest(op));assert.equal(op.walletNonce,s.walletNonce);assert.equal(op.epoch,s.epoch);assert.equal(lower(op.quote.relayer),lower(relayer));assertFeeSendInclusionTime(op.deadline,now(),s.block.woHeader.timestamp);
  };
  async function quote(row,operation,{observedGasFloor=0n}={}){
   assert(await available());assert.equal(row.generation,3);
@@ -153,6 +147,7 @@ export function createFeeExecutor(db,{chain,relayer,grantId,signer,sendRaw,prefl
   await assertCanonicalAdvance(rpc,s.block,locked.block);assertContextCompatible(s.block,locked.block,tx,op);
   assertSameAccounts(simulation.accounts,await captureAccounts(rpc,accountEntries(simulation.accounts),locked.block));
   assert.equal(fingerprint(bound(tx)),commitment);s=locked;
+  assertFeeSendInclusionTime(op.deadline,now(),locked.block.woHeader.timestamp);
   }catch(error){
    sendStopped(error);
    await releaseUnbroadcastSend(db,{id,grantId,relayer:lower(relayer),hash:signed.hash});

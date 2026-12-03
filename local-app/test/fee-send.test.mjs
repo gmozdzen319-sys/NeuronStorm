@@ -51,14 +51,26 @@ test('Quoted Send: genuine WebAuthn, PostgreSQL consumption, token amounts and a
  await t.test('default disabled and v2 cannot use fee path',async()=>{await assert.rejects(createFeeSend(app.db,{loadWallet,chain}).prepare(account,{}));generation=2;await assert.rejects(prepare());generation=3;});
  await t.test('one fresh assertion sends once, fee review is exact',async()=>{const p=await prepare();assert.equal(p.review.networkFee,'1.0');assert.equal(p.review.serviceFee,'0.05');assert.equal(p.review.totalFee,'1.05');assert.equal(p.review.amount,'0.007');assert.equal(executions,0);const response=d.assertion(p.options.challenge);assert.equal((await service.confirm(account,{id:p.id,response})).status,'confirmed');await assert.rejects(service.confirm(account,{id:p.id,response}));assert.equal(executions,1);});
  await t.test('token precision comes from server; no fee deduction from token amount',async()=>{const p=await prepare({token:'0x0000000000000000000000000000000000000004',amount:'7',decimals:18});const job=await app.db.prepare('SELECT plan FROM passkey_native_operations WHERE id=$1').get(p.id);assert.equal(JSON.parse(job.plan).operation.quote.amount,'7000000');assert.equal(p.review.totalFee,'1.05');assert.equal((await service.confirm(account,{id:p.id,response:d.assertion(p.options.challenge)})).status,'confirmed');await assert.rejects(prepare({token:'0x0000000000000000000000000000000000000004',amount:'7.1'}));});
- await t.test('native validity stays 120 seconds; arbitrary compatible tokens receive bounded 300 seconds',async()=>{
+ await t.test('confirmation windows stay unchanged and signed deadlines allow block inclusion',async()=>{
   for(const token of [ZERO_TOKEN,'0x0000000000000000000000000000000000000004','0x0000000000000000000000000000000000000005']){
    const p=await prepare({token,amount:'1'}),job=await app.db.prepare('SELECT plan,expires_at FROM passkey_native_operations WHERE id=$1').get(p.id),op=JSON.parse(job.plan).operation;
    assert.equal(job.expires_at-time,token===ZERO_TOKEN?120000:300000);
-   assert.equal(op.deadline,String(Math.floor(job.expires_at/1000)));assert.equal(p.options.timeout,120000);
+   assert.equal(op.deadline,String(Math.floor(job.expires_at/1000)+240));assert.equal(p.options.timeout,120000);
    const response=d.assertion(p.options.challenge),changed={...op,deadline:String(BigInt(op.deadline)+1n)};changed.digest=feeDigest(changed);
    await assert.rejects(verifyQuotedAssertion(changed,response,row));await stop(p.id);
   }
+ });
+ await t.test('A late but valid passkey approval gets execution time without extending unsigned reviews',async()=>{
+  const normalExecute=executor.execute,p=await prepare(),before=executions;
+  executor.execute=async input=>{
+   const job=await app.db.prepare('SELECT phase,expires_at FROM passkey_native_operations WHERE id=$1').get(input.id);
+   assert.equal(job.phase,'authorized');assert.equal(job.expires_at,Number(input.prepared.operation.deadline)*1000);
+   time+=75000;
+   assert(job.expires_at>time);
+   await normalExecute(input);
+  };
+  try{time+=100000;assert.equal((await service.confirm(account,{id:p.id,response:d.assertion(p.options.challenge)})).status,'confirmed');assert.equal(executions,before+1);}
+  finally{executor.execute=normalExecute;}
  });
  await t.test('every quote parameter is authenticated',async()=>{const p=await prepare(),job=await app.db.prepare('SELECT plan FROM passkey_native_operations WHERE id=$1').get(p.id),op=JSON.parse(job.plan).operation,response=d.assertion(p.options.challenge);for(const [key,value] of [['amount','8'],['recipient','0x0000000000000000000000000000000000000004'],['token','0x0000000000000000000000000000000000000004'],['networkFee','2'],['gasPrice','101'],['relayer','0x0000000000000000000000000000000000000004'],['requestId','0x'+'b'.repeat(64)]]){const changed={...op,quote:{...op.quote,[key]:value}};changed.digest=feeDigest(changed);await assert.rejects(verifyQuotedAssertion(changed,response,row),key);}await stop(p.id);});
  await t.test('same operation never reuses challenge, even at same timestamp',async()=>{const p=await prepare(),response=d.assertion(p.options.challenge);await stop(p.id);const q=await prepare();assert.notEqual(q.options.challenge,p.options.challenge);await assert.rejects(service.confirm(account,{id:q.id,response}));});
