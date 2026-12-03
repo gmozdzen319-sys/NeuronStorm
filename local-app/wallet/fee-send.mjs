@@ -3,12 +3,19 @@ import {expireFeeSends} from './send-expiry.mjs';
 import {diagnoseSend,sendStage,sendStopped,sendExpired} from './send-diagnostics.mjs';
 import assert from 'node:assert/strict';
 import {randomBytes,randomUUID} from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
 import {formatUnits} from 'quais';
 import {feeAddress,feeDigest,quotedFee,tokenAmount,ZERO_TOKEN} from './fee-operation.mjs';
 import {verifyQuotedAssertion} from './operation.mjs';
 import {FEE_SEND_INCLUSION_BUFFER_MS,assertFeeSendInclusionTime} from './fee-send-timing.mjs';
 
 const fail=(status,message)=>Object.assign(new Error(message),{status});
+const quoteHeadChanged=error=>{
+ const evidence=error?.canonicalityEvidence;
+ return error?.code==='ERR_ASSERTION'&&error.operator==='strictEqual'&&Boolean(evidence)&&
+  typeof evidence.expected?.hash==='string'&&typeof evidence.observed?.hash==='string'&&
+  evidence.expected.hash!==evidence.observed.hash&&error.expected===evidence.expected.hash&&error.actual===evidence.observed.hash;
+};
 const unavailable=()=>fail(423,'Sending is temporarily unavailable. Your funds remain in your wallet.');
 // Deliberately not enabled by environment or HTTP parameters. A pinned v3
 // assignment loader and a reviewed fee executor must be wired server-side.
@@ -23,7 +30,7 @@ export function createFeeSend(db,{loadWallet,chain,executor=null,now=Date.now}){
   assert.equal(row.account_id,account.id);
   return row;
  }
- async function prepare(account,input){
+ async function prepareReview(account,input){
   accountRequired(account);if(!await available())throw unavailable();
   sendStage('prepare.wallet');
   const row=await wallet(account);let recipient,token;
@@ -63,6 +70,22 @@ export function createFeeSend(db,{loadWallet,chain,executor=null,now=Date.now}){
   sendStage('prepare.validate');
   const prepared=await executor.prepare(row,structuredClone(op),view,pricing);
   assert.deepEqual(prepared.operation,op,'Executor changed the requested operation');
+  return {row,id,expires,op,fee,asset,token,recipient,amount,prepared};
+ }
+ async function prepare(account,input){
+  let review;
+  for(let attempt=0;attempt<2;attempt++){
+   try{review=await prepareReview(account,input);break;}
+   catch(error){
+    if(!quoteHeadChanged(error))throw error;
+    if(attempt===1)throw fail(503,'Quai returned inconsistent block data. No transaction was sent. Try Review transfer again in a moment.');
+    // Restart the unsigned review from freshly pinned state. Never retry the
+    // database write, a passkey confirmation, signing or broadcast.
+    sendStage('quote.stabilization');
+    await delay(350);
+   }
+  }
+  const {row,id,expires,op,fee,asset,token,recipient,amount,prepared}=review;
   let expiredCount=0;
   await db.transaction(async()=>{
    await db.prepare('SELECT id FROM passkey_accounts WHERE id=$1 FOR UPDATE').get(account.id);

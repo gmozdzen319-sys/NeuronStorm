@@ -11,6 +11,7 @@ import {feeDigest,ZERO_TOKEN} from '../wallet/fee-operation.mjs';
 import {createFeeAssignments} from '../wallet/fee-assignment.mjs';
 import {verifyQuotedAssertion} from '../wallet/operation.mjs';
 import {expireFeeSends} from '../wallet/send-expiry.mjs';
+import {assertCanonicalBlock} from '../wallet/head-guard.mjs';
 import {sendStatusText} from '../public/passkey-ui.js';
 const b64=x=>Buffer.from(x).toString('base64url'),sha=x=>createHash('sha256').update(x).digest();
 const recipient='0x0000000000000000000000000000000000000001';
@@ -49,6 +50,32 @@ test('Quoted Send: genuine WebAuthn, PostgreSQL consumption, token amounts and a
  const prepare=(extra={})=>service.prepare(account,{recipient,amount:'0.007',token:ZERO_TOKEN,...extra});
  const stop=id=>app.db.prepare("UPDATE passkey_native_operations SET phase='stopped' WHERE id=$1").run(id);
  await t.test('default disabled and v2 cannot use fee path',async()=>{await assert.rejects(createFeeSend(app.db,{loadWallet,chain}).prepare(account,{}));generation=2;await assert.rejects(prepare());generation=3;});
+ await t.test('Unsigned review restarts on a changed block, never on other failures',async()=>{
+  const previousQuote=executor.quote,previousSnapshot=chain.snapshot,before=executions;
+  const block={hash:'0x'+'a'.repeat(64),woHeader:{hash:'0x'+'a'.repeat(64),parentHash:'0x'+'9'.repeat(64),location:'0x0000',number:'0x10',timestamp:'0x1'},header:{quaiStateSize:'0x1',gasLimit:'0x989680'}};
+  const hash='0x'+'b'.repeat(64);
+  const conflict=()=>assertCanonicalBlock(async()=>({...block,hash,woHeader:{...block.woHeader,hash}}),block);
+  const rows=async()=>Number((await app.db.prepare('SELECT count(*) AS count FROM passkey_native_operations').get()).count);
+  for(const token of [ZERO_TOKEN,'0x0000000000000000000000000000000000000004']){
+   let snapshots=0,quotes=0;const count=await rows();
+   chain.snapshot=async(...args)=>{snapshots++;return previousSnapshot(...args);};
+   executor.quote=async(...args)=>{if(++quotes===1)await conflict();return previousQuote(...args);};
+   try{
+    const p=await prepare({token});assert.equal(snapshots,2);assert.equal(quotes,2);
+    assert.equal(await rows(),count+1);assert.equal(executions,before);assert(p.options.challenge);
+    await stop(p.id);
+   }finally{chain.snapshot=previousSnapshot;executor.quote=previousQuote;}
+  }
+  let quotes=0;const count=await rows();
+  try{
+   executor.quote=async()=>{quotes++;await conflict();};
+   await assert.rejects(prepare(),{status:503,message:/No transaction was sent/});
+   assert.equal(quotes,2);assert.equal(await rows(),count);
+   quotes=0;executor.quote=async()=>{quotes++;throw Error('Unrelated quote failure');};
+   await assert.rejects(prepare(),/Unrelated quote failure/);
+   assert.equal(quotes,1);assert.equal(await rows(),count);assert.equal(executions,before);
+  }finally{executor.quote=previousQuote;}
+ });
  await t.test('one fresh assertion sends once, fee review is exact',async()=>{const p=await prepare();assert.equal(p.review.networkFee,'1.0');assert.equal(p.review.serviceFee,'0.05');assert.equal(p.review.totalFee,'1.05');assert.equal(p.review.amount,'0.007');assert.equal(executions,0);const response=d.assertion(p.options.challenge);assert.equal((await service.confirm(account,{id:p.id,response})).status,'confirmed');await assert.rejects(service.confirm(account,{id:p.id,response}));assert.equal(executions,1);});
  await t.test('token precision comes from server; no fee deduction from token amount',async()=>{const p=await prepare({token:'0x0000000000000000000000000000000000000004',amount:'7',decimals:18});const job=await app.db.prepare('SELECT plan FROM passkey_native_operations WHERE id=$1').get(p.id);assert.equal(JSON.parse(job.plan).operation.quote.amount,'7000000');assert.equal(p.review.totalFee,'1.05');assert.equal((await service.confirm(account,{id:p.id,response:d.assertion(p.options.challenge)})).status,'confirmed');await assert.rejects(prepare({token:'0x0000000000000000000000000000000000000004',amount:'7.1'}));});
  await t.test('confirmation windows stay unchanged and signed deadlines allow block inclusion',async()=>{
