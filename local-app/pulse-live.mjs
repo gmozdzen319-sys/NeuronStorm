@@ -1,4 +1,5 @@
 import {createHash,randomBytes,randomInt} from 'node:crypto';
+import {activeSeasons,seasonalMood} from './pulse-seasons.mjs';
 // Ephemeral HTTPS relay. No addresses, free text, location inference or offline queue.
 export function createPulseLive({clock=()=>Date.now(),random=randomInt}={}) {
  const members=new Map(),deliveries=new Map();
@@ -16,23 +17,24 @@ export function createPulseLive({clock=()=>Date.now(),random=randomInt}={}) {
   if(b.action==='leave'){if(m?.node===b.node)members.delete(key);return {events:[]};}
   if(b.action==='poll'){
    const p=b.preferences;
-   if(!p||p.enabled!==true||typeof p.receive!=='boolean'||!['great','good','normal','bad','sad'].includes(p.mood)||!Number.isFinite(p.mood_until)||p.mood_until<=now/1000||p.mood_until>now/1000+86402||p.country!=null&&!/^[A-Z]{2}$/.test(p.country))fail('Choose a current mood');
+   if(!p||p.enabled!==true||typeof p.receive!=='boolean'||!(['great','good','normal','bad','sad'].includes(p.mood)||(b.seasonal===true&&activeSeasons(now,'both').includes(p.mood)))||!Number.isFinite(p.mood_until)||p.mood_until<=now/1000||p.mood_until>now/1000+86402||p.country!=null&&!/^[A-Z]{2}$/.test(p.country))fail('Choose a current mood');
    if(!Array.isArray(b.blocked)||b.blocked.length>1000||b.blocked.some(x=>!/^[a-f0-9]{64}$/.test(x)))fail('Invalid block list');
    if(!m){if(members.size>=10000)fail('Pulse is busy');m={node:b.node,events:[],sent:0,blocked:new Set()};members.set(key,m);}
    if(m.node!==b.node)fail('Pulse is already enabled on another device');
-   m.p={enabled:true,receive:p.receive,mood:p.mood,mood_until:p.mood_until,country:p.country||null};m.seen=now;m.blocked=new Set(b.blocked);
+   m.p={enabled:true,receive:p.receive,mood:p.mood,mood_until:p.mood_until,country:p.country||null};m.seasonal=b.seasonal===true;m.seen=now;m.blocked=new Set(b.blocked);
    for(const id of Array.isArray(b.acks)?b.acks.slice(0,64):[]){const d=deliveries.get(id);if(d?.to===key&&!d.acked&&!m.blocked.has(d.from)){d.acked=true;push(members.get(d.from),{type:'delivered',id,country:d.country,mood:d.mood});}}
   }else{
    if(!m||m.node!==b.node)fail('Enable Pulse again');
    m.seen=now;
    if(b.action==='send'){
     if(m.p.mood_until<=now/1000)fail('Choose your mood again');
+    if(seasonalMood(m.p.mood)&&!activeSeasons(now,'both').includes(m.p.mood))fail('This seasonal Pulse has ended. Choose another mood.');
     if(now-m.sent<15000)fail('Wait a few seconds before sending another Pulse');
     if(deliveries.size>=10000)fail('Pulse is busy; try again shortly');
     m.sent=now;push(m,{type:'searching'});
-    const available=[...members].filter(([id,r])=>id!==key&&r.p.receive&&['good','great'].includes(r.p.mood)&&r.p.mood_until>now/1000&&!r.blocked.has(key)&&!m.blocked.has(id)&&r.events.length<60);
+    const available=[...members].filter(([id,r])=>id!==key&&r.p.receive&&(['good','great'].includes(r.p.mood)||activeSeasons(now,'both').includes(r.p.mood))&&(!seasonalMood(m.p.mood)||r.seasonal)&&r.p.mood_until>now/1000&&!r.blocked.has(key)&&!m.blocked.has(id)&&r.events.length<60);
     if(!available.length)push(m,{type:'error',code:'NO_ELIGIBLE_PEER_FOUND'});
-    else{const [to,r]=available[random(available.length)],id=randomBytes(16).toString('hex');deliveries.set(id,{from:key,to,at:now,mood:r.p.mood,country:r.p.country||null,acked:false});push(m,{type:'selected',origin:m.p.country||null,country:r.p.country||null});push(r,{type:'received',id,subject:key,mood:m.p.mood,country:m.p.country||null});}
+    else{const [to,r]=available[random(available.length)],id=randomBytes(16).toString('hex');deliveries.set(id,{from:key,to,at:now,mood:m.p.mood,country:r.p.country||null,acked:false});push(m,{type:'selected',origin:m.p.country||null,country:r.p.country||null});push(r,{type:'received',id,subject:key,mood:m.p.mood,country:m.p.country||null});}
    }else if(b.action==='react'){
     const d=deliveries.get(b.pulse);
     if(!d||d.to!==key||!d.acked||d.reacted||!['heart','hug','smile'].includes(b.reaction)||m.blocked.has(d.from)||members.get(d.from)?.blocked.has(key))fail('Reaction unavailable');
