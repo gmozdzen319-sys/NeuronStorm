@@ -1,8 +1,8 @@
 import {createPulseLive} from './pulse-live.mjs';
 // Access only. Solar observations are fetched directly from NASA/NOAA by Desktop.
 // No bearer grants, cached authorization or separate identity system.
-export function createPulseAccess({account}) {
-  const live=createPulseLive();
+export function createPulseAccess({account,resolveCountry}) {
+  const live=createPulseLive({resolveCountry});
   return async function pulseAccess(req,res,path) {
     if (!(path==='/pulse'||path.startsWith('/pulse/')||path==='/api/pulse'||path.startsWith('/api/pulse/'))) return false;
     res.setHeader('Cache-Control','private, no-store');

@@ -109,7 +109,7 @@ export async function createApp({ database = process.env.DATABASE_URL, databaseP
     } catch { throw failure(400, 'Invalid data.'); }
   }
   const networkActivity=createNetworkActivity(db,now);
-  const pulseAccess=createPulseAccess({account:async req=>(await account(req))||await passkeys.session(cookies(req).ns_passkey_session)});
+  const pulseAccess=createPulseAccess({resolveCountry:req=>geoLookup(clientIp(req,trustProxy)),account:async req=>(await account(req))||await passkeys.session(cookies(req).ns_passkey_session)});
   const server = http.createServer(async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');

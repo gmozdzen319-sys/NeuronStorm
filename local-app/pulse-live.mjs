@@ -1,8 +1,8 @@
 import {createHash,randomBytes,randomInt} from 'node:crypto';
 import {activeSeasons,seasonalMood} from './pulse-seasons.mjs';
 import {createCommunity} from './pulse-community.mjs';
-// Ephemeral HTTPS relay. No addresses, free text, location inference or offline queue.
-export function createPulseLive({clock=()=>Date.now(),random=randomInt}={}) {
+// Ephemeral HTTPS relay. No IP storage, free text or offline queue. Country-only lookup is provided by the server.
+export function createPulseLive({clock=()=>Date.now(),random=randomInt,resolveCountry=()=>null}={}) {
  const members=new Map(),deliveries=new Map(),community=createCommunity(clock());
  const subject=id=>createHash('sha256').update('ns-pulse-v1:'+id).digest('hex');
  const push=(m,event)=>{if(m&&m.events.length<64)m.events.push(event);};
@@ -45,7 +45,7 @@ export function createPulseLive({clock=()=>Date.now(),random=randomInt}={}) {
     m.events=m.events.filter(e=>e.subject!==b.subject);
    }
   }
-  return {subject:key,events:m.events.splice(0,64),status:'Online · HTTPS relay',...(m.communityVersion?{community:community.snapshot(members,now)}:{})};
+  return {subject:key,events:m.events.splice(0,64),status:'Online · HTTPS relay',country:m.p.country,...(m.communityVersion?{community:community.snapshot(members,now)}:{})};
  }
  async function handle(req,res,account,reauth){
   const send=(status,value)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value));};
@@ -54,7 +54,13 @@ export function createPulseLive({clock=()=>Date.now(),random=randomInt}={}) {
   let size=0,chunks=[];
   try{for await(const chunk of req){size+=chunk.length;if(size>70000){send(413,{error:'Request too large'});return;}chunks.push(chunk);}
    if(await reauth()!==account){send(401,{error:'Session changed'});return;}
-   send(200,act(account,JSON.parse(Buffer.concat(chunks).toString('utf8'))));
+   const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+   if(body?.action==='poll'&&body.countryMode==='ip'&&body.preferences){
+    let country=null;if(body.preferences.auto_country===true){try{country=resolveCountry(req);}catch{}}
+    body.preferences.country=/^[A-Z]{2}$/.test(country||'')?country:null;
+    body.preferences.share_presence=body.preferences.auto_country===true;
+   }
+   send(200,act(account,body));
   }catch(e){send(e.status||400,{error:e.status?e.message:'Invalid Pulse request'});}
  }
  return {act,handle};
