@@ -45,7 +45,7 @@ export function createPulseLive({clock=()=>Date.now(),random=randomInt,resolveCo
     m.events=m.events.filter(e=>e.subject!==b.subject);
    }
   }
-  return {subject:key,events:m.events.splice(0,64),status:'Online · HTTPS relay',country:m.p.country,...(m.communityVersion?{community:community.snapshot(members,now)}:{})};
+  return {subject:key,events:m.events.splice(0,64),status:'Online · HTTPS relay',country:m.p.country,availableRecipients:[...members].filter(([id,r])=>id!==key&&r.p.receive&&(['good','great'].includes(r.p.mood)||activeSeasons(now,'both').includes(r.p.mood))&&(!seasonalMood(m.p.mood)||r.seasonal)&&r.p.mood_until>now/1000&&!r.blocked.has(key)&&!m.blocked.has(id)&&r.events.length<60).length,...(m.communityVersion?{community:community.snapshot(members,now)}:{})};
  }
  async function handle(req,res,account,reauth){
   const send=(status,value)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value));};
