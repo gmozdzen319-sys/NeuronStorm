@@ -1,8 +1,9 @@
 import {createHash,randomBytes,randomInt} from 'node:crypto';
 import {activeSeasons,seasonalMood} from './pulse-seasons.mjs';
+import {createCommunity} from './pulse-community.mjs';
 // Ephemeral HTTPS relay. No addresses, free text, location inference or offline queue.
 export function createPulseLive({clock=()=>Date.now(),random=randomInt}={}) {
- const members=new Map(),deliveries=new Map();
+ const members=new Map(),deliveries=new Map(),community=createCommunity(clock());
  const subject=id=>createHash('sha256').update('ns-pulse-v1:'+id).digest('hex');
  const push=(m,event)=>{if(m&&m.events.length<64)m.events.push(event);};
  const fail=message=>{throw Object.assign(new Error(message),{status:400});};
@@ -21,8 +22,8 @@ export function createPulseLive({clock=()=>Date.now(),random=randomInt}={}) {
    if(!Array.isArray(b.blocked)||b.blocked.length>1000||b.blocked.some(x=>!/^[a-f0-9]{64}$/.test(x)))fail('Invalid block list');
    if(!m){if(members.size>=10000)fail('Pulse is busy');m={node:b.node,events:[],sent:0,blocked:new Set()};members.set(key,m);}
    if(m.node!==b.node)fail('Pulse is already enabled on another device');
-   m.p={enabled:true,receive:p.receive,mood:p.mood,mood_until:p.mood_until,country:p.country||null};m.seasonal=b.seasonal===true;m.seen=now;m.blocked=new Set(b.blocked);
-   for(const id of Array.isArray(b.acks)?b.acks.slice(0,64):[]){const d=deliveries.get(id);if(d?.to===key&&!d.acked&&!m.blocked.has(d.from)){d.acked=true;push(members.get(d.from),{type:'delivered',id,country:d.country,mood:d.mood});}}
+   m.p={enabled:true,receive:p.receive,mood:p.mood,mood_until:p.mood_until,country:p.country||null,share_presence:p.share_presence===true,share_mood:p.share_mood===true,participate_event:p.participate_event===true};m.communityVersion=b.communityVersion===1;m.seasonal=b.seasonal===true;m.seen=now;m.blocked=new Set(b.blocked);
+   for(const id of Array.isArray(b.acks)?b.acks.slice(0,64):[]){const d=deliveries.get(id);if(d?.to===key&&!d.acked&&!m.blocked.has(d.from)){d.acked=true;community.acknowledge(members.get(d.from),m,now);push(members.get(d.from),{type:'delivered',id,country:d.country,mood:d.mood});}}
   }else{
    if(!m||m.node!==b.node)fail('Enable Pulse again');
    m.seen=now;
@@ -37,14 +38,14 @@ export function createPulseLive({clock=()=>Date.now(),random=randomInt}={}) {
     else{const [to,r]=available[random(available.length)],id=randomBytes(16).toString('hex');deliveries.set(id,{from:key,to,at:now,mood:m.p.mood,country:r.p.country||null,acked:false});push(m,{type:'selected',origin:m.p.country||null,country:r.p.country||null});push(r,{type:'received',id,subject:key,mood:m.p.mood,country:m.p.country||null});}
    }else if(b.action==='react'){
     const d=deliveries.get(b.pulse);
-    if(!d||d.to!==key||!d.acked||d.reacted||!['heart','hug','smile'].includes(b.reaction)||m.blocked.has(d.from)||members.get(d.from)?.blocked.has(key))fail('Reaction unavailable');
-    d.reacted=true;push(members.get(d.from),{type:'reaction',id:b.pulse,reaction:b.reaction});
+    if(!d||d.to!==key||!d.acked||d.reacted||!['heart','hug','smile','thank_you','not_alone','beautiful_day'].includes(b.reaction)||m.blocked.has(d.from)||members.get(d.from)?.blocked.has(key))fail('Reaction unavailable');
+    d.reacted=true;push(members.get(d.from),{type:'reaction',id:b.pulse,reaction:members.get(d.from)?.communityVersion?b.reaction:({thank_you:'heart',not_alone:'hug',beautiful_day:'smile'}[b.reaction]||b.reaction)});
    }else if(b.action==='block'){
     if(!/^[a-f0-9]{64}$/.test(b.subject||'')||m.blocked.size>=1000)fail('Invalid member');m.blocked.add(b.subject);
     m.events=m.events.filter(e=>e.subject!==b.subject);
    }
   }
-  return {subject:key,events:m.events.splice(0,64),status:'Online · HTTPS relay'};
+  return {subject:key,events:m.events.splice(0,64),status:'Online · HTTPS relay',...(m.communityVersion?{community:community.snapshot(members,now)}:{})};
  }
  async function handle(req,res,account,reauth){
   const send=(status,value)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value));};
