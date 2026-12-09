@@ -16,7 +16,7 @@ import {createWalletRPC as notificationRPC} from './wallet/chain.mjs';
 import {currentWalletForIdentity} from './current-wallet.mjs';
 import {createSendProgress} from './wallet/send-progress.mjs';
 import {loadLegal,initLegal,legalPage} from './legal.mjs';
-import {createPasskeyAccounts,passkeyConfiguration} from './passkey-accounts.mjs';
+import {createPasskeyAccounts,passkeyConfiguration,PASSKEY_SESSION_SECONDS} from './passkey-accounts.mjs';
 import {createPasskeyWallet,createTokenBalanceReader} from './passkey-wallet.mjs';
 import {configuredFeeWallet} from './wallet/configured-fee.mjs';
 import {withFeeWallet} from './wallet/fee-wallet.mjs';
@@ -160,7 +160,7 @@ export async function createApp({ database = process.env.DATABASE_URL, databaseP
         const result=await passkeys.verify(purpose,browser||'',input);
         await recordDailyLogin(db,result.account,now());
         await passkeys.logout(cookies(req).ns_passkey_session);
-        res.setHeader('Set-Cookie',[cookie('ns_passkey_session',result.raw,28800),cookie('ns_passkey_challenge','',0)]);
+        res.setHeader('Set-Cookie',[cookie('ns_passkey_session',result.raw,PASSKEY_SESSION_SECONDS),cookie('ns_passkey_challenge','',0)]);
         return json(200,{account:result.account});
       }
       if(path.startsWith('/api/passkey/wallet')||path==='/api/passkey/devices'){

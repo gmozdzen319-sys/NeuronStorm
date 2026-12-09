@@ -4,6 +4,7 @@ import {assignCloneWallet} from './wallet-infrastructure.mjs';
 import {communityAddress} from './passkey-community.mjs';
 import {passkeyRole} from './passkey-role.mjs';
 
+export const PASSKEY_SESSION_SECONDS=30*24*60*60;
 const secret=()=>randomBytes(32).toString('base64url');
 export const passkeyHash=value=>createHash('sha256').update(value).digest('hex');
 const fail=(status,message)=>Object.assign(new Error(message),{status});
@@ -100,7 +101,7 @@ export function createPasskeyAccounts(db,{config,legal,now=Date.now,onRegistered
           if(!checked.verified)throw Error();owner=c.account_id;
           await db.prepare('UPDATE passkey_credentials SET counter=$1,last_used=$2,backed_up=$3 WHERE id=$4').run(checked.authenticationInfo.newCounter,now(),checked.authenticationInfo.credentialBackedUp,c.id);
         }
-        await db.prepare('INSERT INTO passkey_sessions VALUES($1,$2,$3,$4)').run(passkeyHash(raw),owner,credentialID,now()+28800000);
+        await db.prepare('INSERT INTO passkey_sessions VALUES($1,$2,$3,$4)').run(passkeyHash(raw),owner,credentialID,now()+PASSKEY_SESSION_SECONDS*1000);
       });
     }catch{throw fail(401,'The passkey could not be verified. Please start again.');}
     return {raw,account:await session(raw)};

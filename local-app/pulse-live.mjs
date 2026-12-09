@@ -18,7 +18,8 @@ export function createPulseLive({clock=()=>Date.now(),random=randomInt,resolveCo
   if(b.action==='leave'){if(m?.node===b.node)members.delete(key);return {events:[]};}
   if(b.action==='poll'){
    const p=b.preferences;
-   if(!p||p.enabled!==true||typeof p.receive!=='boolean'||!(['great','good','normal','bad','sad'].includes(p.mood)||(b.seasonal===true&&activeSeasons(now,'both').includes(p.mood)))||!Number.isFinite(p.mood_until)||p.mood_until<=now/1000||p.mood_until>now/1000+86402||p.country!=null&&!/^[A-Z]{2}$/.test(p.country))fail('Choose a current mood');
+   const awaitingMood=p?.mood==null&&p?.mood_until===0;
+   if(!p||p.enabled!==true||typeof p.receive!=='boolean'||(!awaitingMood&&(!(['great','good','normal','bad','sad'].includes(p.mood)||(b.seasonal===true&&activeSeasons(now,'both').includes(p.mood)))||!Number.isFinite(p.mood_until)||p.mood_until<=now/1000||p.mood_until>now/1000+86402))||p.country!=null&&!/^[A-Z]{2}$/.test(p.country))fail('Choose a current mood');
    if(!Array.isArray(b.blocked)||b.blocked.length>1000||b.blocked.some(x=>!/^[a-f0-9]{64}$/.test(x)))fail('Invalid block list');
    if(!m){if(members.size>=10000)fail('Pulse is busy');m={node:b.node,events:[],sent:0,blocked:new Set()};members.set(key,m);}
    if(m.node!==b.node)fail('Pulse is already enabled on another device');

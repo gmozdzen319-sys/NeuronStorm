@@ -1,3 +1,4 @@
+import http from 'node:http';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {generateKeyPairSync,randomBytes,createHash,sign} from 'node:crypto';
@@ -60,6 +61,12 @@ test('Passkey account integration with actual P-256 signatures and PostgreSQL sc
  await t.test('wrong userHandle cannot switch accounts',async()=>{const r=await service.options('login',browser),response=device.assertion(r.options);response.response.userHandle=b64(randomBytes(32));await assert.rejects(service.verify('login',browser,{id:r.id,response}));});
  await t.test('wrong signature rejected; no reusable failed challenge',async()=>{const r=await service.options('login',browser),response=device.assertion(r.options);response.response.signature=b64(randomBytes(72));await assert.rejects(service.verify('login',browser,{id:r.id,response}));await assert.rejects(service.verify('login',browser,{id:r.id,response:device.assertion(r.options)}));});
  await t.test('expiry and logout invalidate access',async()=>{const r=await service.options('login',browser);clock+=120001;await assert.rejects(service.verify('login',browser,{id:r.id,response:device.assertion(r.options)}));await service.logout(registered.raw);assert.equal(await service.session(registered.raw),null);});
+ await t.test('shared session survives service restart for 30 days with an absolute expiry',async()=>{
+  const original=clock,r=await service.options('login',browser),s=await service.verify('login',browser,{id:r.id,response:device.assertion(r.options)});
+  const reopened=createPasskeyAccounts(app.db,{config,legal,now:()=>clock});
+  for(const days of [1,7,29]){clock=original+days*86400000;assert.equal((await reopened.session(s.raw)).id,s.account.id);}
+  clock=original+30*86400000;assert.equal(await reopened.session(s.raw),null);clock=original;
+ });
  await t.test('revoked credential cannot login or retain a session',async()=>{const r=await service.options('login',browser),s=await service.verify('login',browser,{id:r.id,response:device.assertion(r.options)});await app.db.prepare('UPDATE passkey_credentials SET revoked_at=$1 WHERE account_id=$2').run(clock,s.account.id);assert.equal(await service.session(s.raw),null);const n=await service.options('login',browser);await assert.rejects(service.verify('login',browser,{id:n.id,response:device.assertion(n.options)}));});
  await t.test('wallet has no fake address, QR, zero balance or authorized send',async()=>{const s=await wallet.state(registered.account);assert.equal(s.address,null);assert.equal(s.quaiBalance,null);assert.equal(s.receiveAvailable,false);assert.equal(s.sendAvailable,false);assert.throws(()=>wallet.blocked(registered.account),e=>e.status===423);assert.throws(()=>wallet.blocked(null),e=>e.status===401);});
  await t.test('custom token addition disabled while saved tokens remain account-isolated',async()=>{const metadata={contract:'0x0000000000000000000000000000000000000001',name:'Example',symbol:'EX',decimals:18};await assert.rejects(wallet.preview(registered.account,metadata),e=>e.status===403);await assert.rejects(wallet.add(registered.account,metadata),e=>e.status===403);assert.equal((await wallet.tokens(registered.account)).tokens.length,0);await app.db.prepare('INSERT INTO passkey_tokens VALUES($1,$2,$3,$4,$5)').run(registered.account.id,metadata.contract,metadata.name,metadata.symbol,metadata.decimals);assert.equal((await wallet.tokens(registered.account)).tokens.length,1);assert.equal((await wallet.state(registered.account)).tokens.length,1);assert.equal((await wallet.state({id:'unrelated',method:'passkey'})).tokens.length,0);});
@@ -159,4 +166,19 @@ test('New registration enrolls v3 atomically; old login never enrolls or migrate
  const d=authenticator(cfg),r=await broken.options('register','rollback');await assert.rejects(broken.verify('register','rollback',{id:r.id,response:d.register(r.options)}));
  assert.equal((await app.db.prepare('SELECT COUNT(*) AS n FROM passkey_accounts').get()).n,3);
  assert.equal((await app.db.prepare('SELECT COUNT(*) AS n FROM passkey_fee_signup_queue').get()).n,2);
+});
+
+test('HTTP login issues persistent shared cookie; Pulse survives server restart and logout revokes it',async t=>{
+ const prior={...process.env};Object.assign(process.env,{NS_PASSKEY_ENABLED:'true',NS_PASSKEY_ORIGIN:config.origin,NS_PASSKEY_RP_ID:config.rpID});
+ const database='pulse-session-restart-'+randomBytes(8).toString('hex');let clock=Date.now(),app=await createApp({database,legal,now:()=>clock});
+ t.after(async()=>{await app.close();for(const k of ['NS_PASSKEY_ENABLED','NS_PASSKEY_ORIGIN','NS_PASSKEY_RP_ID'])if(prior[k]===undefined)delete process.env[k];else process.env[k]=prior[k];});
+ const service=createPasskeyAccounts(app.db,{config,legal,now:()=>clock}),device=authenticator(),r=await service.options('register','registration');await service.verify('register','registration',{id:r.id,response:device.register(r.options)});
+ await new Promise(r=>app.server.listen(0,'127.0.0.1',r));let base='http://127.0.0.1:'+app.server.address().port;
+ const post=(path,cookie='',body={})=>new Promise((resolve,reject)=>{const req=http.request(base+path,{method:body===null?'GET':'POST',headers:{Host:'localhost:3000',Origin:config.origin,Cookie:cookie,'Content-Type':'application/json'}},res=>{let text='';res.on('data',b=>text+=b);res.on('end',()=>{const headers=new Headers();for(const [k,v] of Object.entries(res.headers))for(const value of Array.isArray(v)?v:[v])if(value)headers.append(k,value);resolve(new Response(text,{status:res.statusCode,headers}));});});req.on('error',reject);req.end(body===null?undefined:JSON.stringify(body));});
+ const options=await post('/api/passkey/login/options');assert.equal(options.status,200,await options.clone().text());const challengeCookie=options.headers.getSetCookie()[0].split(';')[0],challenge=await options.json();
+ const login=await post('/api/passkey/login/verify',challengeCookie,{id:challenge.id,response:device.assertion(challenge.options)});assert.equal(login.status,200);
+ const setCookie=login.headers.getSetCookie().find(x=>x.startsWith('ns_passkey_session='));assert.match(setCookie,/Max-Age=2592000/);assert.match(setCookie,/HttpOnly/);assert.match(setCookie,/SameSite=Strict/);const cookie=setCookie.split(';')[0];
+ for(let i=0;i<4;i++)assert.equal((await post('/api/pulse/access',cookie,null)).status,200);
+ await app.close();clock+=29*86400000;app=await createApp({database,legal,now:()=>clock});await new Promise(r=>app.server.listen(0,'127.0.0.1',r));base='http://127.0.0.1:'+app.server.address().port;
+ assert.equal((await post('/api/pulse/access',cookie,null)).status,200);assert.equal((await post('/api/logout',cookie)).status,200);assert.equal((await post('/api/pulse/access',cookie,null)).status,401);
 });
